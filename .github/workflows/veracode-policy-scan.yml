@@ -51,30 +51,41 @@ on:
       language:
         required: true
         type: string
+      default_runs_on:
+        required: true
+        type: string
+      debug:
+        required: false
+        type: string
 
 jobs:
   policy_scan:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.default_runs_on) }}
     name: policy scan
 
     steps:
       - name: checkout repo
-        uses: actions/checkout@v4
-      
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.owner }}/${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          token: ${{ inputs.token }}
+
       # get the compiled binary from a previous job
       - name: get archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: veracode-artifact
           path: ./veracode_artifact_directory
 
-      - name: set version
+      - name: Set version
+        shell: bash
         run: |
           echo "VERSION=${{ github.run_id }}-$(date +'%Y%m%d-%H%M%S')" >> $GITHUB_ENV
 
       # run the policy scan action
       - name: Veracode Upload and Scan Action Step
-        uses: veracode/uploadandscan-action@v0.1.7
+        uses: veracode/uploadandscan-action@v0.2.4
         id: upload_and_scan
         with:
           appname: ${{ inputs.profile_name }}
@@ -89,11 +100,14 @@ jobs:
           # include: ${{ inputs.modules_to_scan }}
           failbuild: ${{ inputs.break_build_policy_findings }}
           gitRepositoryUrl: ${{ github.server_url }}/${{ inputs.source_repository }}
+          deleteincompletescan: true
+          workflowApp: true
+          debug: ${{ inputs.debug }}
 
       - name: Veracode Policy Results
         id: prepare-results
         if: always()
-        uses: Veracode/github-actions-integration-helper@v0.1.6
+        uses: veracode/github-actions-integration-helper@v0.1.13
         with:
           action: 'preparePolicyResults'
           token: ${{ inputs.token }}
@@ -105,14 +119,16 @@ jobs:
           fail_checks_on_policy: ${{ inputs.break_build_policy_findings }}
           fail_checks_on_error: ${{ inputs.break_build_on_error }}
           filter_mitigated_flaws: ${{ inputs.filter_mitigated_flaws }}
+          head_sha: ${{ inputs.sha }}
+          gitRepositoryUrl: ${{ github.server_url }}/${{ inputs.source_repository }}
 
   veracode-remove-sandbox:
     needs: policy_scan
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.default_runs_on) }}
     if: ${{ github.event.client_payload.user_config.sandbox_scan.execute_remove_sandbox_action && always() }}
     name: Remove Sandbox
     steps:
-      - uses: veracode/github-actions-integration-helper@v0.1.6
+      - uses: veracode/github-actions-integration-helper@v0.1.13
         with:
           action: 'removeSandbox'
           vid: ${{ secrets.VERACODE_API_ID }}
@@ -122,24 +138,24 @@ jobs:
 
   code-scanning-alert:
     needs: policy_scan
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.default_runs_on) }}
     if: ${{ inputs.create_code_scanning_alert && always() }}
     name: Create code scanning alerts
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: ${{ inputs.owner }}/${{ inputs.repo }}
           ref: ${{ inputs.ref }}
           token: ${{ inputs.token }}
 
       - name: Get scan results
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: policy-flaws
           path: /tmp
 
       - name: Convert policy scan output to SARIF format
-        uses: Veracode/veracode-pipeline-scan-results-to-sarif@v2.0.4
+        uses: Veracode/veracode-pipeline-scan-results-to-sarif@v2.0.5
         with:
           scan-type: policy
           results-json: '/tmp/policy_flaws.json'
@@ -153,23 +169,23 @@ jobs:
   create-issues:
     needs: policy_scan
     if: ${{ inputs.create_issue && always() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.default_runs_on) }}
     name: Create issues
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: ${{ inputs.owner }}/${{ inputs.repo }}
           ref: ${{ inputs.ref }}
           token: ${{ inputs.token }}
 
       - name: Get flaw file
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: 'policy-flaws'
           path: /tmp
 
       - name: Create flaws as issues
-        uses: veracode/veracode-flaws-to-issues@v2.2.25
+        uses: veracode/veracode-flaws-to-issues@v2.2.26
         with:
           scan-results-json: '/tmp/policy_flaws.json'
           repo_owner: ${{ inputs.owner }}
