@@ -1,0 +1,198 @@
+name: Sync from upstream
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"              # weekly, Monday 04:00 ...
+      timezone: "Australia/Sydney"   # ... Sydney time (daylight saving handled by GitHub)
+  workflow_dispatch:
+
+env:
+  UPSTREAM_REPO: veracode/github-actions-integration
+  UPSTREAM_BRANCH: main
+  TARGET_BRANCH: main
+  CONFLICT_BRANCH: upstream-sync          # used only when the merge has conflicts
+  # Files/folders that are ALWAYS kept as your version. Upstream changes to them
+  # are never applied, only reported in the run summary. Space-separated.
+  # helper/cli: your repo's own daily "Update the Veracode CLI" job keeps these
+  # binaries current; taking upstream's copies causes a binary conflict every sync.
+  PROTECTED_PATHS: "repo_list.yml veracode.yml helper/cli"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Optional org-owned GitHub App token. Used only if the APP_CLIENT_ID
+      # variable is set; otherwise SYNC_TOKEN (PAT), then the built-in token.
+      - name: Create GitHub App token
+        id: app-token
+        if: ${{ vars.APP_CLIENT_ID != '' }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          filter: blob:none
+          token: ${{ steps.app-token.outputs.token || secrets.SYNC_TOKEN || github.token }}
+
+      # Required: the merge commit needs an author. This is GitHub's official
+      # Actions bot identity (shows the Actions icon on the commit).
+      - name: Configure git
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+      - name: Merge and push
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.SYNC_TOKEN || github.token }}
+          # Pin gh to THIS repo (otherwise it prefers the remote named "upstream").
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_REF="upstream/${UPSTREAM_BRANCH}"
+          UPSTREAM_SHA="$(git rev-parse --short "$UPSTREAM_REF")"
+          TARGET_SHA="$(git rev-parse HEAD)"
+          read -r -a PROTECTED <<< "$PROTECTED_PATHS"
+          SUMMARY="$GITHUB_STEP_SUMMARY"
+
+          if ! BASE="$(git merge-base HEAD "$UPSTREAM_REF")"; then
+            echo "::error::${TARGET_BRANCH} shares no history with ${UPSTREAM_REPO}. Was the repo copied instead of imported/forked?"
+            exit 1
+          fi
+
+          # ---------- Report on protected files (every run) ----------
+          {
+            echo "## Protected files and folders"
+            echo "Kept as your version. Upstream changes to them are **not** applied."
+            echo
+          } >> "$SUMMARY"
+          for f in "${PROTECTED[@]}"; do
+            echo "### \`$f\`" >> "$SUMMARY"
+            if git diff --quiet "$BASE" "$UPSTREAM_REF" -- "$f"; then
+              echo "No upstream changes since the last sync." >> "$SUMMARY"
+            else
+              echo "::notice file=$f::Upstream changed $f since the last sync. Not applied; see the run summary."
+              {
+                echo "**Upstream changed this file since the last sync (not applied):**"
+                echo '```diff'
+                git diff --no-renames --stat=120 "$BASE" "$UPSTREAM_REF" -- "$f" | head -n 50
+                git diff --no-renames "$BASE" "$UPSTREAM_REF" -- "$f" | grep -v '^Binary files' | head -n 300
+                echo '```'
+              } >> "$SUMMARY"
+            fi
+            if ! git diff --quiet HEAD "$UPSTREAM_REF" -- "$f"; then
+              {
+                echo "<details><summary>Full difference: yours (-) vs upstream (+)</summary>"
+                echo
+                echo '```diff'
+                if [ "$(git cat-file -t "HEAD:$f" 2>/dev/null)" = "tree" ]; then
+                  # Folder (e.g. helper/cli binaries): list files, not binary diffs
+                  echo "# A = only upstream has it, D = only you have it, M = both have it, contents differ"
+                  git diff --no-renames --name-status HEAD "$UPSTREAM_REF" -- "$f" | head -n 100
+                else
+                  git diff HEAD "$UPSTREAM_REF" -- "$f" | head -n 300
+                fi
+                echo '```'
+                echo "</details>"
+              } >> "$SUMMARY"
+            else
+              echo "Your copy is identical to upstream." >> "$SUMMARY"
+            fi
+            echo >> "$SUMMARY"
+          done
+
+          # Put the protected files back to your version (staged, not committed).
+          restore_protected() {
+            for f in "${PROTECTED[@]}"; do
+              # Drop whatever the merge produced (incl. conflicts and files
+              # upstream added inside a protected folder), then put yours back.
+              git rm -r -q -f --ignore-unmatch -- "$f"
+              rm -rf -- "$f"
+              if git cat-file -e "${TARGET_SHA}:${f}" 2>/dev/null; then
+                git checkout "$TARGET_SHA" -- "$f"
+              fi
+            done
+          }
+
+          # Merge upstream into the current branch without touching protected files.
+          # Returns 0 = committed, 1 = real conflicts in other files (merge aborted).
+          merge_keep_protected() {
+            local msg="$1"
+            git merge --no-commit --no-ff "$UPSTREAM_REF" || true
+            if ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+              echo "::error::git merge failed before producing a merge state."; exit 1
+            fi
+            restore_protected
+            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+              echo "Conflicting files:"; git diff --name-only --diff-filter=U
+              git merge --abort
+              return 1
+            fi
+            git commit -q --no-edit -m "$msg"
+            return 0
+          }
+
+          if git merge-base --is-ancestor "$UPSTREAM_REF" HEAD; then
+            echo "**Already up to date** with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${UPSTREAM_SHA})." | tee -a "$SUMMARY"
+            exit 0
+          fi
+
+          if merge_keep_protected "Merge ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${UPSTREAM_SHA}) into ${TARGET_BRANCH}"; then
+            git push origin "HEAD:${TARGET_BRANCH}"
+            echo "**Merged and pushed** upstream ${UPSTREAM_SHA}." | tee -a "$SUMMARY"
+            exit 0
+          fi
+
+          # ---------- Conflicts in other files: work on a side branch ----------
+          if git ls-remote --exit-code --heads origin "$CONFLICT_BRANCH" >/dev/null; then
+            git fetch --no-tags origin "+refs/heads/${CONFLICT_BRANCH}:refs/remotes/origin/${CONFLICT_BRANCH}"
+            if git merge-base --is-ancestor "$UPSTREAM_REF" "origin/${CONFLICT_BRANCH}"; then
+              echo "${CONFLICT_BRANCH} already contains ${UPSTREAM_SHA}; leaving it untouched."
+            else
+              git checkout -q -B "$CONFLICT_BRANCH" "origin/${CONFLICT_BRANCH}"
+              if merge_keep_protected "Merge ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${UPSTREAM_SHA}) into ${CONFLICT_BRANCH}"; then
+                git push origin "HEAD:refs/heads/${CONFLICT_BRANCH}"
+              else
+                echo "::warning::Upstream moved to ${UPSTREAM_SHA} and conflicts with ${CONFLICT_BRANCH}; update it by hand."
+              fi
+            fi
+          else
+            # New side branch = upstream + your protected files pinned on top.
+            git checkout -q -B "$CONFLICT_BRANCH" "$UPSTREAM_REF"
+            restore_protected
+            git diff --cached --quiet || git commit -q -m "Keep our ${PROTECTED_PATHS}"
+            git push origin "HEAD:refs/heads/${CONFLICT_BRANCH}"
+          fi
+
+          if [ "$(gh pr list --head "$CONFLICT_BRANCH" --base "$TARGET_BRANCH" --state open --json number --jq length)" = "0" ]; then
+            gh pr create \
+              --head "$CONFLICT_BRANCH" \
+              --base "$TARGET_BRANCH" \
+              --title "Sync from upstream ${UPSTREAM_REPO} (merge conflicts)" \
+              --body "Automatic merge of \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` failed due to conflicts. Resolve them in this PR and merge.
+
+          \`${PROTECTED_PATHS}\` on this branch are pinned to your version. If any of them show a conflict, keep **your** (${TARGET_BRANCH}) side. Upstream's changes to them are listed in the workflow run summary."
+          fi
+
+          echo "::warning::Merge conflicts; see the open PR from ${CONFLICT_BRANCH}."
+          echo "**Merge conflicts**: see the open PR from \`${CONFLICT_BRANCH}\`." >> "$SUMMARY"
